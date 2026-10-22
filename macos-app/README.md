@@ -108,4 +108,5 @@ MelkLED/
   Views/DetailViews.swift             light / group / all-lights adapters
   Views/MenuBarPanel.swift            menu bar extra
   Views/SettingsView.swift            Settings window
+Tools/render-icon.swift               draws the app icon; regenerates AppIcon.appiconset (see header)
 ```
