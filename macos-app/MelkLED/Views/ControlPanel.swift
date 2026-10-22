@@ -14,6 +14,7 @@ import SwiftUI
 
 struct ControlPanel<Actions: View>: View {
     @Environment(MelkController.self) private var controller
+    @AppStorage(SettingsKey.whiteLEDs) private var useWhiteLEDs = true
     let title: String
     let subtitle: String
     var statusColor: Color? = nil
@@ -231,6 +232,11 @@ struct ControlPanel<Actions: View>: View {
                         .tint(state.warm == preset.warm ? .accentColor : nil)
                     }
                 }
+                Label(useWhiteLEDs ? "Maximum brightness: the white LEDs are on with RGB on top. Neutral is the brightest."
+                                   : "Standard white. Turn on Maximum brightness white in Settings for more light.",
+                      systemImage: useWhiteLEDs ? "sun.max.fill" : "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

@@ -97,6 +97,16 @@ struct RGB: Codable, Hashable {
         RGB(r: 205, g: 228, b: 255).mixed(with: RGB(r: 255, g: 176, b: 92), Double(warm) / 100)
     }
 
+    /// RGB laid over the strip's white LEDs in White mode. Neutral is full
+    /// RGB white (the strip's maximum output); warm and cool tint the white
+    /// toward amber or blue.
+    static func whiteLEDTint(warm: Int) -> RGB {
+        let w = max(0, min(100, warm))
+        return w >= 50
+            ? RGB.white.mixed(with: RGB(r: 255, g: 165, b: 70), Double(w - 50) / 50)
+            : RGB.white.mixed(with: RGB(r: 160, g: 205, b: 255), Double(50 - w) / 50)
+    }
+
     private static func clamp(_ v: Int) -> Int { max(0, min(255, v)) }
 }
 
@@ -176,14 +186,19 @@ struct LightState: Codable, Hashable {
         return "\(look), \(brightness)%"
     }
 
+    /// The command that puts the strip in this state's mode.
+    var modeCommand: LightCommand {
+        switch mode {
+        case .color: return .color(color)
+        case .white: return .white(warm)
+        case .effect: return .effect(effect)
+        }
+    }
+
     /// Commands that reproduce this look on a strip, power first.
     var commands: [LightCommand] {
-        var out: [LightCommand] = [.power(true)]
-        switch mode {
-        case .color: out.append(.color(color))
-        case .white: out.append(.white(warm))
-        case .effect: out += [.effect(effect), .speed(speed)]
-        }
+        var out: [LightCommand] = [.power(true), modeCommand]
+        if mode == .effect { out.append(.speed(speed)) }
         out.append(.brightness(brightness))
         return out
     }
@@ -234,33 +249,48 @@ enum LightCommand: Hashable {
         }
     }
 
-    /// The 9-byte wire frame. `boostWhite` drives the dominant white channel at
-    /// full power instead of splitting a fixed 100% budget between the warm and
-    /// cool LEDs, which roughly doubles neutral white output.
-    func frame(boostWhite: Bool) -> Data {
+    /// The command's own 9-byte frame. White here is the temperature-only
+    /// frame; the white-LED path needs per-strip context, so
+    /// MelkController builds those frames itself.
+    var frame: Data {
         switch self {
         case .power(let on): return MelkProtocol.power(on: on)
         case .color(let rgb): return MelkProtocol.color(r: rgb.r, g: rgb.g, b: rgb.b)
-        case .white(let warm):
-            let (w, c) = Self.whiteChannels(warm: warm, boost: boostWhite)
-            return MelkProtocol.colorTemperature(warm: w, cold: c)
+        case .white(let warm): return MelkProtocol.colorTemperature(warmPercent: warm)
         case .effect(let id): return MelkProtocol.effect(id: id)
         case .speed(let s): return MelkProtocol.effectSpeed(percent: s)
         case .brightness(let b): return MelkProtocol.brightness(percent: b)
         }
     }
+}
 
-    /// Warm/cold channel levels (0-100) for a temperature (0 cool, 100 warm).
-    /// Balanced: warm + cold = 100 (the reference implementations' mapping).
-    /// Boosted: the larger channel is pinned at 100 and the other scaled to
-    /// keep the same ratio, so every temperature runs at maximum output.
-    static func whiteChannels(warm: Int, boost: Bool) -> (warm: Int, cold: Int) {
-        let w = max(0, min(100, warm))
-        let c = 100 - w
-        guard boost else { return (w, c) }
-        let hi = max(w, c)
-        return (Int((Double(w) * 100 / Double(hi)).rounded()),
-                Int((Double(c) * 100 / Double(hi)).rounded()))
+extension LightCommand {
+    /// The frames to write for this command on a strip, tracking its white
+    /// LEDs. White mode switches them on (once per connection, unless already
+    /// known on) and lays an RGB tint over them; any other mode needs them
+    /// off, and power off is the only thing that clears them, so leaving
+    /// White mode costs a quick off/on.
+    func frames(useWhiteLEDs: Bool, whiteLEDsOn: inout Bool, whiteLEDsVerified: inout Bool) -> [Data] {
+        func clearing() -> [Data] {
+            guard whiteLEDsOn else { return [] }
+            whiteLEDsOn = false
+            return [MelkProtocol.power(on: false), MelkProtocol.power(on: true)]
+        }
+        switch self {
+        case .power(let on):
+            if !on { whiteLEDsOn = false }
+            return [frame]
+        case .white(let warm) where useWhiteLEDs:
+            let lead = whiteLEDsOn && whiteLEDsVerified ? [] : [MelkProtocol.whiteLEDs()]
+            whiteLEDsOn = true
+            whiteLEDsVerified = true
+            let tint = RGB.whiteLEDTint(warm: warm)
+            return lead + [MelkProtocol.color(r: tint.r, g: tint.g, b: tint.b)]
+        case .white, .color, .effect:
+            return clearing() + [frame]
+        case .speed, .brightness:
+            return [frame]
+        }
     }
 }
 

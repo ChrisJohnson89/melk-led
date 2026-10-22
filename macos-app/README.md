@@ -23,10 +23,11 @@ Bluetooth permission identity independent of any launching terminal.
     full intensity; the brightness slider does the dimming.
   - White: temperature slider plus Cool / Daylight / Neutral / Soft / Warm.
   - Effect: the nine built-in effects plus speed.
-- **Brighter whites**: "Boost white brightness" (Settings, on by default)
-  drives the stronger white channel at 100% instead of splitting a fixed
-  budget between warm and cool, so neutral white is up to twice as bright.
-  Brightness is also re-synced to the strip on every connect.
+- **Maximum brightness white**: White mode lights the strips' dedicated
+  white LEDs and lays RGB on top (neutral = full RGB white), which is far
+  brighter than RGB white alone. Warm and cool tint it. Switching from White
+  to a colour or effect blinks the strip off for an instant, the only way to
+  turn the white LEDs off. Brightness is also re-synced on every connect.
 - **Scenes**: one tap to a look. Save the current look as a scene, or build a
   colour sequence that fades or jumps between colours (optionally looping).
   A starter set (Bright, Reading, Movie, Night, Party, Sunset, Ocean) is
@@ -42,7 +43,7 @@ Bluetooth permission identity independent of any launching terminal.
   wins" coalescing and paced writes, so slider drags and fades never flood
   the radio. The mandatory MELK login handshake is handled automatically.
 - **Lights menu** shortcuts: All On (⌥⌘↑), All Off (⌥⌘↓), Scan (⌘R).
-- **Settings**: menu bar icon, open at login, connect at launch, white boost.
+- **Settings**: menu bar icon, open at login, connect at launch, maximum brightness white.
 
 Everything persists as small JSON files in
 `~/Library/Application Support/MelkLED/`: `devices.json` (names, order and

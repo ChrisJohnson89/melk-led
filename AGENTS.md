@@ -58,11 +58,23 @@ Implemented in `melk_led/device.py :: MelkDevice._login`.
 
 Encoded in `melk_led/protocol.py`; pinned by `tests/test_protocol.py`.
 
-White-channel note: the reference implementations always send WW+CC=100,
-which runs each LED bank at half power for neutral white. The two bytes are
-independent, so the macOS app's "Boost white brightness" setting (default on)
-pins the stronger channel at 100 and scales the other to keep the ratio
-(neutral = `64 64`). `protocol.py` keeps the balanced mapping.
+White LEDs (verified on hardware 2026-10-22, all four strips):
+
+| Function | Bytes | Notes |
+|---|---|---|
+| White LEDs on | `7E 07 05 01 64 FF 02 01 EF` | from elkbledom `models.json` "white" for MELK-OA10 |
+
+- On its own it shows the dedicated white LEDs only (dim).
+- A colour frame sent *afterwards* adds RGB on top while the white LEDs
+  stay lit. White LEDs + RGB `FF FF FF` at brightness 100 is the strip's
+  maximum output, far brighter than RGB white alone.
+- The level byte (`64`) is ignored: 5, 30, 100 and 255 look the same.
+- The brightness command dims white LEDs + RGB smoothly down to 5%.
+- Sending it with level 0 does NOT turn them off. Only power off does, so
+  leaving White mode needs an off/on before the next colour.
+- The temperature frame (`7E 06 05 02 ...`) does not light the white LEDs,
+  and driving both its channels at 100 or 255 is no brighter than RGB
+  white. Brightness bytes above 100 (200, 255) are no brighter either.
 
 ## Effect / scene ids (`EFFECTS_MELK_Ox`)
 
@@ -80,10 +92,11 @@ driving the same strip from the CLI. History note: an HTTP server
 (`127.0.0.1:8765`), Hermes NLU port, and a Claude Code "flash on approval"
 hook existed briefly and were removed on 2026-07-10. The app was overhauled
 into 2.0 on 2026-10-22 (menu bar extra, scenes as looks/sequences, coalescing
-transport, auto-connect/reconnect, sleep timer, identify, white boost).
+transport, auto-connect/reconnect, sleep timer, identify). Same day: White
+mode switched to the white LEDs + RGB for maximum brightness (see above).
 
-- `MelkLED/Protocol/MelkProtocol.swift`: Swift port of the wire protocol. Mirrors `melk_led/protocol.py` (plus a two-channel white builder).
-- `MelkLED/Models/LightState.swift`: `RGB`, `LightState` (the app's record of what a strip shows), `LightCommand` (high-level command with a coalescing slot), `Outbox` (latest value wins per slot).
+- `MelkLED/Protocol/MelkProtocol.swift`: Swift port of the wire protocol. Mirrors `melk_led/protocol.py` (including `whiteLEDs`).
+- `MelkLED/Models/LightState.swift`: `RGB`, `LightState` (the app's record of what a strip shows), `LightCommand` (high-level command with a coalescing slot, plus `frames(...)`, which tracks a strip's white LEDs), `Outbox` (latest value wins per slot).
 - `MelkLED/Models/Scenes.swift`: `LightScene`: a static look or a `ColorSequence` (fade/jump, loop). Starter set written on first launch; all editable. Migrates 1.x step-list scenes.
 - `MelkLED/Models/Groups.swift`: `LightGroup` (name + member UUIDs).
 - `MelkLED/Models/Persistence.swift`: JSON stores under `~/Library/Application Support/MelkLED/`: `devices.json` (id, name, last state, in sidebar order; reads the 1.x alias map), `groups.json`, `scenes.json`.
@@ -110,6 +123,10 @@ App conventions:
   outbox coalesces by slot, so don't add throttling in views.
 - MELK is write-only; `LightState` is what the app last sent, persisted per
   light. The first lit command after each connect also pushes brightness.
+- White mode = white LEDs on + an RGB tint (`RGB.whiteLEDTint`; neutral is
+  full RGB white). Leaving it power-cycles the strip first; powering on
+  re-sends the mode. Setting `useWhiteLEDs` (default on) switches back to
+  the temperature frame.
 
 ### Python package (CLI / reference / automation) — `melk_led/`
 

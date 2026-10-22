@@ -75,7 +75,7 @@ final class MelkController: NSObject {
     var readyCount: Int { devices.filter(\.isReady).count }
 
     var autoConnect: Bool { UserDefaults.standard.object(forKey: SettingsKey.autoConnect) as? Bool ?? true }
-    var boostWhite: Bool { UserDefaults.standard.object(forKey: SettingsKey.boostWhite) as? Bool ?? true }
+    var useWhiteLEDs: Bool { UserDefaults.standard.object(forKey: SettingsKey.whiteLEDs) as? Bool ?? true }
 
     func post(_ text: String) {
         notice = text
@@ -154,6 +154,7 @@ final class MelkController: NSObject {
         device.wantsConnection = false
         device.connectTask?.cancel()
         device.outbox.removeAll()
+        device.inflight.removeAll()
         device.connection = .idle
         if let peripheral = device.peripheral {
             central.cancelPeripheralConnection(peripheral)
@@ -170,8 +171,10 @@ final class MelkController: NSObject {
 
     private func resetTransport(_ device: MelkDevice) {
         device.writeCharacteristic = nil
+        device.inflight.removeAll()
         device.isWriting = false
         device.brightnessSynced = false
+        device.whiteLEDsVerified = false
     }
 
     /// Retry with exponential backoff (1s, 2s, 4s… capped at 60s).
@@ -210,6 +213,9 @@ final class MelkController: NSObject {
             device.connectTask?.cancel()
             device.connection = .ready
             device.reconnectAttempts = 0
+            // Best guess at the white LEDs: lit if the app last left the strip
+            // on in White mode with them in use.
+            device.whiteLEDsOn = self.useWhiteLEDs && device.state.isOn && device.state.mode == .white
             self.pump(device)
         }
     }
@@ -245,10 +251,13 @@ final class MelkController: NSObject {
                 if command.turnsOn && !device.state.isOn {
                     device.outbox.push(.power(true))
                     device.state.isOn = true
+                    if command.slot != .mode { device.outbox.push(device.state.modeCommand) }
                 }
                 device.state.apply(command)
                 device.outbox.push(command)
                 if command.slot == .brightness { device.brightnessSynced = true }
+                // Power off clears the white LEDs, so powering on re-applies the mode.
+                if command == .power(true) { device.outbox.push(device.state.modeCommand) }
             }
             if device.state.isOn && !device.brightnessSynced {
                 device.outbox.push(.brightness(device.state.brightness))
@@ -274,20 +283,30 @@ final class MelkController: NSObject {
         }
     }
 
-    /// Write the next queued frame, then wait `writeGap` before the next one.
+    /// Write the next frame (finishing a multi-frame command first), then
+    /// wait `writeGap` before the next one.
     private func pump(_ device: MelkDevice) {
         guard device.connection == .ready, !device.isWriting,
               let peripheral = device.peripheral,
               let char = device.writeCharacteristic,
-              peripheral.canSendWriteWithoutResponse,
-              let command = device.outbox.pop() else { return }
-        peripheral.writeValue(command.frame(boostWhite: boostWhite), for: char, type: .withoutResponse)
+              peripheral.canSendWriteWithoutResponse else { return }
+        if device.inflight.isEmpty, let command = device.outbox.pop() {
+            device.inflight = frames(for: command, on: device)
+        }
+        guard !device.inflight.isEmpty else { return }
+        peripheral.writeValue(device.inflight.removeFirst(), for: char, type: .withoutResponse)
         device.isWriting = true
         Task { [weak self] in
             try? await Task.sleep(for: Self.writeGap)
             device.isWriting = false
             self?.pump(device)
         }
+    }
+
+    private func frames(for command: LightCommand, on device: MelkDevice) -> [Data] {
+        command.frames(useWhiteLEDs: useWhiteLEDs,
+                       whiteLEDsOn: &device.whiteLEDsOn,
+                       whiteLEDsVerified: &device.whiteLEDsVerified)
     }
 
     // MARK: - Lights

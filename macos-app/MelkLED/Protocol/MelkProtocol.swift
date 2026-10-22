@@ -128,14 +128,18 @@ enum MelkProtocol {
     /// Set white colour temperature.
     /// `warmPercent` 0-100: 0 = fully cool white, 100 = fully warm white.
     static func colorTemperature(warmPercent: Int) -> Data {
-        let warm = Int(clamp(warmPercent, 0, 100))
-        return colorTemperature(warm: warm, cold: 100 - warm)
+        let warm = clamp(warmPercent, 0, 100)
+        let cold = UInt8(100 - Int(warm))
+        return frame([0x7E, 0x06, 0x05, 0x02, warm, cold, 0xFF, 0x08, 0xEF])
     }
 
-    /// Set the warm and cold white channels independently, each 0-100.
-    /// The frame carries both levels; they need not sum to 100.
-    static func colorTemperature(warm: Int, cold: Int) -> Data {
-        frame([0x7E, 0x06, 0x05, 0x02, clamp(warm, 0, 100), clamp(cold, 0, 100), 0xFF, 0x08, 0xEF])
+    /// Switch on the strip's dedicated white LEDs. Verified on MELK-OA10
+    /// hardware: alone it shows the white LEDs only (dim); a colour frame
+    /// sent afterwards adds RGB on top while they stay lit, so white LEDs +
+    /// RGB white is the strip's maximum output. The level byte is ignored,
+    /// `brightness` dims both, and only power off turns them back off.
+    static func whiteLEDs() -> Data {
+        frame([0x7E, 0x07, 0x05, 0x01, 0x64, 0xFF, 0x02, 0x01, 0xEF])
     }
 
     /// Select a built-in effect / scene by id.

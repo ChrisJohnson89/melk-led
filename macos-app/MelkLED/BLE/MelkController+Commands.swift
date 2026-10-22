@@ -56,7 +56,7 @@ extension MelkController {
         send(look.commands, to: targets)
     }
 
-    /// Re-send white to lights showing it (after the white boost setting changes).
+    /// Re-send white to lights showing it (after the white LED setting changes).
     func refreshWhite() {
         for device in devices where device.state.isOn && device.state.mode == .white {
             transmit(.white(device.state.warm), to: device)

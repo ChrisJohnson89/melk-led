@@ -11,14 +11,14 @@ import ServiceManagement
 
 enum SettingsKey {
     static let autoConnect = "autoConnect"
-    static let boostWhite = "boostWhite"
+    static let whiteLEDs = "useWhiteLEDs"
     static let showMenuBarExtra = "showMenuBarExtra"
 }
 
 struct SettingsView: View {
     @Environment(MelkController.self) private var controller
     @AppStorage(SettingsKey.autoConnect) private var autoConnect = true
-    @AppStorage(SettingsKey.boostWhite) private var boostWhite = true
+    @AppStorage(SettingsKey.whiteLEDs) private var useWhiteLEDs = true
     @AppStorage(SettingsKey.showMenuBarExtra) private var showMenuBarExtra = true
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
@@ -47,10 +47,10 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("Boost white brightness", isOn: $boostWhite)
-                    .onChange(of: boostWhite) { controller.refreshWhite() }
+                Toggle("Maximum brightness white", isOn: $useWhiteLEDs)
+                    .onChange(of: useWhiteLEDs) { controller.refreshWhite() }
             } footer: {
-                Text("Runs the stronger of the warm and cool white LEDs at full power instead of splitting one budget between them. Neutral white gets up to twice as bright. Turn off if white looks wrong on your strips.")
+                Text("White mode lights the strips' dedicated white LEDs with RGB on top, about as bright as they go. Switching from White to a colour or effect blinks the strip off for an instant, the only way to turn the white LEDs off. Turn this off to use the strip's standard white-temperature command instead.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

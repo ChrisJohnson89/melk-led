@@ -58,7 +58,15 @@ final class MelkDevice: Identifiable {
     @ObservationIgnored var peripheral: CBPeripheral?
     @ObservationIgnored var writeCharacteristic: CBCharacteristic?
     @ObservationIgnored var outbox = Outbox()
+    /// Remaining frames of a multi-frame command, written before the next pop.
+    @ObservationIgnored var inflight: [Data] = []
     @ObservationIgnored var isWriting = false
+    /// Whether the strip's white LEDs are lit. Only power off clears them, so
+    /// leaving White mode costs a quick power cycle. `whiteLEDsVerified` is
+    /// false until the app itself has switched them on this connection; until
+    /// then White mode re-sends the switch in case the guess is wrong.
+    @ObservationIgnored var whiteLEDsOn = false
+    @ObservationIgnored var whiteLEDsVerified = false
     /// Hardware brightness is unknown after each connect; the first command
     /// that lights the strip also pushes the app's brightness so they agree.
     @ObservationIgnored var brightnessSynced = false

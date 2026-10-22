@@ -49,6 +49,10 @@ def test_color_temperature():
     assert hx(protocol.color_temperature(50)) == "7e 06 05 02 32 32 ff 08 ef"
 
 
+def test_white_leds():
+    assert hx(protocol.white_leds()) == "7e 07 05 01 64 ff 02 01 ef"
+
+
 def test_effect():
     assert hx(protocol.effect(int(protocol.Effect.RAINBOW_CYCLE))) == "7e 05 03 10 06 ff ff 00 ef"
 

@@ -107,6 +107,18 @@ def color_temperature(warm_percent: int) -> bytes:
     return _frame(0x7E, 0x06, 0x05, 0x02, warm, cold, 0xFF, 0x08, 0xEF)
 
 
+def white_leds() -> bytes:
+    """Switch on the strip's dedicated white LEDs (MELK-OA10).
+
+    Verified on hardware 2026-10-22: on its own this shows the white LEDs
+    only (dim). A colour frame sent afterwards adds RGB on top while the
+    white LEDs stay lit, so white LEDs + RGB white is the strip's maximum
+    output. The level byte is ignored, ``brightness`` dims both, and only
+    power off turns the white LEDs back off.
+    """
+    return _frame(0x7E, 0x07, 0x05, 0x01, 0x64, 0xFF, 0x02, 0x01, 0xEF)
+
+
 def effect(effect_id: int) -> bytes:
     """Select a built-in effect / scene by id (see :class:`Effect`)."""
     e = _clamp(effect_id, 0, 255)
