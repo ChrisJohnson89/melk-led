@@ -1,40 +1,53 @@
-# MelkLED.app — native macOS controller
+# MelkLED.app: native macOS controller
 
-A polished, standalone SwiftUI + CoreBluetooth app for controlling
-**MELK-OA10** BLE LED strips locally. This is the production front end for the
-project; the Python package (`../melk_led`) remains as a reference protocol
-implementation and CLI.
+A standalone SwiftUI + CoreBluetooth app for controlling **MELK-OA10** (and
+other ELK-BLEDOM family) BLE LED strips locally. This is the production front
+end for the project; the Python package (`../melk_led`) remains as a reference
+protocol implementation and CLI.
 
 ## Why native
 
 The MELK wire protocol is tiny and fully documented in
-[../AGENTS.md](../AGENTS.md), so reimplementing it in Swift is quick and buys a
-first-class native app with **zero py2app / TCC friction**: the app declares
+[../AGENTS.md](../AGENTS.md), so reimplementing it in Swift buys a first-class
+native app with **zero py2app / TCC friction**: the app declares
 `NSBluetoothAlwaysUsageDescription` in its own `Info.plist`, so it owns its
 Bluetooth permission identity independent of any launching terminal.
 
 ## Features
 
-- Sidebar of controllers, an **All Lights** row, and your own **Groups**.
-- Power, full colour picker + preset swatches, brightness, and white-temperature.
-- **Custom scenes**: build your own one-tap scenes in the scene editor
-  (ordered steps: power, colour, brightness, white, effect, effect speed).
-  **Movie** is the only built-in. Right-click a scene to edit or delete it;
-  the editor has a live "Preview on all lights" button.
-- **Groups**: create rooms like "Living Room" from any set of controllers,
-  edit membership any time (sidebar right-click, or the pencil on the group
-  page), and control the whole group at once.
-- **Reassign / rename controllers**: rename any controller from its page
-  (pencil button); names persist across launches.
-- Scan for new controllers; the four already-discovered units are seeded so
-  the app is useful on first launch.
-- The mandatory MELK login handshake (`7E 07 83`, then `7E 04 04`) plus
-  connect/retry is handled automatically; frames queued while a strip is
-  connecting are flushed once login completes.
+- **Sidebar** with All Lights, your Groups and every light, each with an
+  inline power switch and a live colour dot. Drag to reorder.
+- **One control panel for any target** (a light, a group, or all lights):
+  power, brightness, and a Colour / White / Effect mode switch.
+  - Colour: hue/saturation wheel plus presets. Colours are always sent at
+    full intensity; the brightness slider does the dimming.
+  - White: temperature slider plus Cool / Daylight / Neutral / Soft / Warm.
+  - Effect: the nine built-in effects plus speed.
+- **Brighter whites**: "Boost white brightness" (Settings, on by default)
+  drives the stronger white channel at 100% instead of splitting a fixed
+  budget between warm and cool, so neutral white is up to twice as bright.
+  Brightness is also re-synced to the strip on every connect.
+- **Scenes**: one tap to a look. Save the current look as a scene, or build a
+  colour sequence that fades or jumps between colours (optionally looping).
+  A starter set (Bright, Reading, Movie, Night, Party, Sunset, Ocean) is
+  created on first launch; everything is editable, duplicable and deletable.
+- **Menu bar extra**: all-lights power and brightness, a switch per group and
+  light, and scenes, without opening the window. Closing the window keeps
+  the app in the menu bar.
+- **Sleep timer**: turn a light, group or everything off in 15 min to 2 h,
+  dimming over the last 30 seconds.
+- **Identify**: blink a light to find out which strip it is.
+- **Reliable connections**: known lights connect at launch and reconnect with
+  backoff after drop outs. Commands are queued per light with "latest value
+  wins" coalescing and paced writes, so slider drags and fades never flood
+  the radio. The mandatory MELK login handshake is handled automatically.
+- **Lights menu** shortcuts: All On (⌥⌘↑), All Off (⌥⌘↓), Scan (⌘R).
+- **Settings**: menu bar icon, open at login, connect at launch, white boost.
 
 Everything persists as small JSON files in
-`~/Library/Application Support/MelkLED/` (`devices.json`, `groups.json`,
-`scenes.json`).
+`~/Library/Application Support/MelkLED/`: `devices.json` (names, order and
+last known state per light), `groups.json`, `scenes.json`. Files from 1.x
+(alias map, step-list scenes) are migrated on load.
 
 ## Build & run
 
@@ -49,6 +62,10 @@ open ~/Library/Developer/Xcode/DerivedData/MelkLED-*/Build/Products/Release/Melk
 On first launch, macOS shows a one-time Bluetooth permission prompt. Click
 Allow. The app targets macOS 14+.
 
+A strip accepts one BLE connection at a time. If you also drive it from the
+CLI or the official app, turn off "Connect to lights at launch" or quit
+MelkLED first.
+
 ## Releases
 
 Prebuilt `MelkLED.app` bundles are attached to
@@ -58,8 +75,8 @@ a new one, bump the version by pushing a tag; the
 version, zips it, and publishes the release automatically:
 
 ```bash
-git tag v1.2.0
-git push origin v1.2.0
+git tag v2.0.0
+git push origin v2.0.0
 ```
 
 CI has no Apple Developer certificate, so the published app is **unsigned**.
@@ -73,20 +90,22 @@ xattr -dr com.apple.quarantine /Applications/MelkLED.app
 
 ```
 MelkLED/
-  MelkLEDApp.swift              app entry
-  ContentView.swift             split view: sidebar (groups + controllers) + detail
-  Protocol/MelkProtocol.swift   pure wire protocol (port of protocol.py)
-  Models/Scenes.swift           editable scene model (Movie is the only built-in)
-  Models/Groups.swift           group model
-  Models/DeviceStore.swift      JSON persistence (devices/groups/scenes)
-  BLE/MelkDevice.swift          observable per-device model
-  BLE/MelkController.swift      single CBCentralManager BLE owner
-  Views/ControlSurface.swift    reusable control panel + scene grid
-  Views/SceneEditorView.swift   custom scene editor sheet
-  Views/GroupEditorView.swift   group editor sheet
-  Views/DetailViews.swift       device / group / all-lights adapters
+  MelkLEDApp.swift                    app entry: window, menu bar extra, Settings, Lights menu
+  ContentView.swift                   split view, sidebar rows, Router (sheets/alerts), Bluetooth banner
+  Protocol/MelkProtocol.swift         pure wire protocol (port of protocol.py)
+  Models/LightState.swift             RGB, LightState, LightCommand, coalescing Outbox
+  Models/Scenes.swift                 LightScene (look / colour sequence), starter scenes, 1.x migration
+  Models/Groups.swift                 group model
+  Models/Persistence.swift            JSON stores (devices / groups / scenes)
+  BLE/MelkDevice.swift                observable per-light model + transport state
+  BLE/MelkController.swift            CoreBluetooth owner: scan, connect, login, reconnect, paced writes
+  BLE/MelkController+Commands.swift   target commands, identify, sleep timer
+  BLE/MelkController+Playback.swift   scene playback (instant looks, timed colour sequences)
+  Views/ControlPanel.swift            the control panel for any set of lights
+  Views/Controls.swift                colour wheel, gradient slider, cards, swatches
+  Views/SceneViews.swift              scene grid, tile, scene editor
+  Views/GroupEditorView.swift         group editor sheet
+  Views/DetailViews.swift             light / group / all-lights adapters
+  Views/MenuBarPanel.swift            menu bar extra
+  Views/SettingsView.swift            Settings window
 ```
-
-Note: the app no longer runs a local HTTP endpoint. Earlier versions exposed
-`127.0.0.1:8765` for Hermes and a Claude Code "flash on approval" hook; both
-were removed in favour of keeping the app a simple standalone controller.

@@ -2,125 +2,188 @@
 //  Scenes.swift
 //  MelkLED
 //
-//  User-editable scenes. A scene is an ordered list of steps; each step
-//  compiles to one 9-byte protocol frame. "Movie" is the only built-in;
-//  everything else is created by the user in the scene editor and persisted
-//  to scenes.json.
+//  A scene is one tap to a look. Two kinds:
+//    * look      a static snapshot (colour / white / effect + brightness),
+//                usually captured from the lights with "Save Current Look".
+//    * sequence  a list of colours the app steps or fades through, optionally
+//                looping. Played host-side by MelkController+Playback.
+//
+//  Every scene is user-editable; a starter set is written on first launch.
+//  Persisted to scenes.json. Older step-list scenes are migrated on load.
 //
 
 import Foundation
 import SwiftUI
 
-/// One step of a scene. Struct (not enum) so it is trivially Codable and
-/// editable in place: `op` selects which of the value fields apply.
-struct SceneStep: Codable, Identifiable, Hashable {
-    enum Op: String, Codable, CaseIterable, Identifiable {
-        case on, off, color, brightness, white, effect, effectSpeed
-
-        var id: String { rawValue }
-
-        var label: String {
-            switch self {
-            case .on: return "Power on"
-            case .off: return "Power off"
-            case .color: return "Colour"
-            case .brightness: return "Brightness"
-            case .white: return "White temperature"
-            case .effect: return "Effect"
-            case .effectSpeed: return "Effect speed"
-            }
-        }
-    }
-
-    var id = UUID()
-    var op: Op
-
-    // Value fields; which ones matter depends on `op`.
-    var r: Int = 255
-    var g: Int = 255
-    var b: Int = 255
-    var percent: Int = 100       // brightness / effectSpeed
-    var warm: Int = 50           // white temperature (0 cool, 100 warm)
-    var effectID: Int = MelkProtocol.Effect.rainbowCycle.rawValue
-
-    var frame: Data {
-        switch op {
-        case .on: return MelkProtocol.power(on: true)
-        case .off: return MelkProtocol.power(on: false)
-        case .color: return MelkProtocol.color(r: r, g: g, b: b)
-        case .brightness: return MelkProtocol.brightness(percent: percent)
-        case .white: return MelkProtocol.colorTemperature(warmPercent: warm)
-        case .effect: return MelkProtocol.effect(id: effectID)
-        case .effectSpeed: return MelkProtocol.effectSpeed(percent: percent)
-        }
-    }
-
-    /// Short human summary for the editor's step list.
-    var summary: String {
-        switch op {
-        case .on, .off: return op.label
-        case .color: return "Colour (\(r), \(g), \(b))"
-        case .brightness: return "Brightness \(percent)%"
-        case .white: return "White \(warm >= 66 ? "warm" : warm <= 33 ? "cool" : "neutral") (\(warm))"
-        case .effect:
-            let name = MelkProtocol.Effect(rawValue: effectID)?.label ?? "#\(effectID)"
-            return "Effect: \(name)"
-        case .effectSpeed: return "Effect speed \(percent)%"
-        }
-    }
-}
-
-/// A named scene: label, SF Symbol, and the ordered steps to run.
 struct LightScene: Codable, Identifiable, Hashable {
+    enum Kind: String, Codable, CaseIterable, Identifiable {
+        case look, sequence
+        var id: String { rawValue }
+        var label: String { self == .look ? "Static look" : "Colour sequence" }
+    }
+
     var id = UUID()
     var name: String
     var symbol: String = "sparkles"
-    var steps: [SceneStep] = []
-    var isBuiltin: Bool = false
+    var kind: Kind = .look
+    var look = LightState(isOn: true)
+    var sequence = ColorSequence()
 
-    var label: String { name.prefix(1).uppercased() + name.dropFirst() }
+    init(id: UUID = UUID(), name: String, symbol: String = "sparkles", kind: Kind = .look,
+         look: LightState = LightState(isOn: true), sequence: ColorSequence = ColorSequence()) {
+        self.id = id
+        self.name = name
+        self.symbol = symbol
+        self.kind = kind
+        self.look = look
+        self.sequence = sequence
+    }
 
-    /// The flat list of frames to write, in order.
-    var frames: [Data] { steps.map(\.frame) }
+    private enum CodingKeys: String, CodingKey {
+        case id, name, symbol, kind, look, sequence
+        case steps  // legacy step-list format
+    }
 
-    /// Swatch colour for the UI, derived from the scene's look.
-    var tint: Color {
-        for step in steps {
-            switch step.op {
-            case .color:
-                return Color(.sRGB, red: Double(step.r) / 255,
-                             green: Double(step.g) / 255, blue: Double(step.b) / 255)
-            case .white:
-                return step.warm >= 50
-                    ? Color(red: 1.0, green: 0.78, blue: 0.5)
-                    : Color(red: 0.65, green: 0.85, blue: 1.0)
-            case .effect:
-                return Color(red: 0.6, green: 0.4, blue: 1.0)
-            default:
-                continue
-            }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, default: UUID())
+        name = try c.decode(String.self, forKey: .name)
+        symbol = c.value(.symbol, default: "sparkles")
+        if c.contains(.kind) {
+            kind = c.value(.kind, default: .look)
+            look = c.value(.look, default: LightState(isOn: true))
+            sequence = c.value(.sequence, default: ColorSequence())
+        } else {
+            // Legacy: an ordered list of single-command steps. Folding them in
+            // order yields the look the scene ended on.
+            let steps = c.value(.steps, default: [LegacyStep]())
+            var state = LightState(isOn: true)
+            for step in steps { step.fold(into: &state) }
+            state.isOn = true
+            kind = .look
+            look = state
         }
-        return Color(white: 0.85)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(symbol, forKey: .symbol)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(look, forKey: .look)
+        try c.encode(sequence, forKey: .sequence)
+    }
+
+    /// Fill for the scene's tile: its colour, or the sequence as a gradient.
+    var tileFill: AnyShapeStyle {
+        switch kind {
+        case .look:
+            return AnyShapeStyle(look.displayColor)
+        case .sequence:
+            let colors = sequence.colors.map(\.color)
+            return colors.count > 1
+                ? AnyShapeStyle(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                : AnyShapeStyle(colors.first ?? .gray)
+        }
+    }
+
+    var detail: String {
+        switch kind {
+        case .look: return look.summary
+        case .sequence:
+            let n = sequence.colors.count
+            return "\(n) colour\(n == 1 ? "" : "s"), \(sequence.transition.label.lowercased())\(sequence.loops ? ", loops" : "")"
+        }
     }
 
     /// SF Symbols offered in the scene editor.
     static let symbolChoices = [
-        "sparkles", "film.fill", "gamecontroller.fill", "moon.stars.fill",
-        "sun.max.fill", "flame.fill", "snowflake", "pawprint.fill",
-        "book.fill", "music.note", "party.popper.fill", "heart.fill",
+        "sparkles", "film.fill", "tv.fill", "gamecontroller.fill", "book.fill",
+        "desktopcomputer", "moon.stars.fill", "bed.double.fill", "sun.max.fill",
+        "sun.horizon.fill", "flame.fill", "snowflake", "leaf.fill", "water.waves",
+        "cup.and.saucer.fill", "music.note", "party.popper.fill", "heart.fill",
+        "pawprint.fill", "theatermasks.fill",
     ]
 }
 
-enum Scenes {
-    /// The single built-in scene. Everything else is user-created.
-    static let movie = LightScene(
-        name: "movie",
-        symbol: "film.fill",
-        steps: [
-            SceneStep(op: .on),
-            SceneStep(op: .color, r: 255, g: 80, b: 15),
-            SceneStep(op: .brightness, percent: 20),
-        ],
-        isBuiltin: true
-    )
+/// Colours the playback engine steps or fades through.
+struct ColorSequence: Codable, Hashable {
+    enum Transition: String, Codable, CaseIterable, Identifiable {
+        case fade, jump
+        var id: String { rawValue }
+        var label: String { self == .fade ? "Fade" : "Jump" }
+    }
+
+    var colors: [RGB] = [RGB(r: 255, g: 0, b: 80), RGB(r: 0, g: 90, b: 255)]
+    /// Fade: time to blend into the next colour. Jump: time each colour holds.
+    var stepSeconds: Double = 3
+    var transition: Transition = .fade
+    var loops = true
+    var brightness = 100
+
+    init(colors: [RGB] = [RGB(r: 255, g: 0, b: 80), RGB(r: 0, g: 90, b: 255)],
+         stepSeconds: Double = 3, transition: Transition = .fade, loops: Bool = true,
+         brightness: Int = 100) {
+        self.colors = colors
+        self.stepSeconds = stepSeconds
+        self.transition = transition
+        self.loops = loops
+        self.brightness = brightness
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ColorSequence()
+        colors = c.value(.colors, default: d.colors)
+        stepSeconds = c.value(.stepSeconds, default: d.stepSeconds)
+        transition = c.value(.transition, default: d.transition)
+        loops = c.value(.loops, default: d.loops)
+        brightness = c.value(.brightness, default: d.brightness)
+    }
+}
+
+/// One step of the pre-2.0 scene format, kept only for migration.
+private struct LegacyStep: Decodable {
+    var op: String
+    var r: Int?, g: Int?, b: Int?
+    var percent: Int?
+    var warm: Int?
+    var effectID: Int?
+
+    func fold(into state: inout LightState) {
+        switch op {
+        case "color": state.apply(.color(RGB(r: r ?? 255, g: g ?? 255, b: b ?? 255)))
+        case "brightness": state.apply(.brightness(percent ?? 100))
+        case "white": state.apply(.white(warm ?? 50))
+        case "effect": state.apply(.effect(effectID ?? MelkProtocol.Effect.rainbowCycle.rawValue))
+        case "effectSpeed": state.apply(.speed(percent ?? 50))
+        default: break
+        }
+    }
+}
+
+enum StarterScenes {
+    /// Written to scenes.json the first time the app runs. All editable.
+    static let all: [LightScene] = [
+        LightScene(name: "Bright", symbol: "sun.max.fill",
+                   look: LightState(isOn: true, mode: .white, warm: 50, brightness: 100)),
+        LightScene(name: "Reading", symbol: "book.fill",
+                   look: LightState(isOn: true, mode: .white, warm: 75, brightness: 90)),
+        LightScene(name: "Movie", symbol: "film.fill",
+                   look: LightState(isOn: true, mode: .color, color: RGB(r: 255, g: 80, b: 15), brightness: 20)),
+        LightScene(name: "Night", symbol: "moon.stars.fill",
+                   look: LightState(isOn: true, mode: .color, color: RGB(r: 255, g: 40, b: 0), brightness: 5)),
+        LightScene(name: "Party", symbol: "party.popper.fill",
+                   look: LightState(isOn: true, mode: .effect, brightness: 100,
+                                    effect: MelkProtocol.Effect.jumpRGB.rawValue, speed: 70)),
+        LightScene(name: "Sunset", symbol: "sun.horizon.fill", kind: .sequence,
+                   sequence: ColorSequence(colors: [RGB(r: 255, g: 120, b: 20), RGB(r: 255, g: 40, b: 90),
+                                                    RGB(r: 140, g: 40, b: 220)],
+                                           stepSeconds: 8, transition: .fade, loops: true)),
+        LightScene(name: "Ocean", symbol: "water.waves", kind: .sequence,
+                   sequence: ColorSequence(colors: [RGB(r: 0, g: 80, b: 255), RGB(r: 0, g: 210, b: 180),
+                                                    RGB(r: 0, g: 40, b: 170)],
+                                           stepSeconds: 6, transition: .fade, loops: true)),
+    ]
 }

@@ -51,12 +51,18 @@ Implemented in `melk_led/device.py :: MelkDevice._login`.
 | Power off | `7E 04 04 00 00 00 FF 00 EF` | — |
 | RGB colour | `7E 00 05 03 RR GG BB 00 EF` | R,G,B = 0–255 |
 | Brightness | `7E 04 01 PP 01 FF FF 00 EF` | PP = 0–100 |
-| White temp | `7E 06 05 02 WW CC FF 08 EF` | WW warm%, CC cold% (WW+CC=100) |
+| White temp | `7E 06 05 02 WW CC FF 08 EF` | WW warm%, CC cold%, each 0-100 (see note) |
 | Effect | `7E 05 03 II 06 FF FF 00 EF` | II = effect id |
 | Effect speed | `7E 04 02 VV FF FF FF 00 EF` | VV = 0–100 |
 | Query state | `7E 00 01 FA 00 00 00 00 EF` | (notify models only) |
 
 Encoded in `melk_led/protocol.py`; pinned by `tests/test_protocol.py`.
+
+White-channel note: the reference implementations always send WW+CC=100,
+which runs each LED bank at half power for neutral white. The two bytes are
+independent, so the macOS app's "Boost white brightness" setting (default on)
+pins the stronger channel at 100 and scales the other to keep the ratio
+(neutral = `64 64`). `protocol.py` keeps the balanced mapping.
 
 ## Effect / scene ids (`EFFECTS_MELK_Ox`)
 
@@ -65,26 +71,45 @@ Encoded in `melk_led/protocol.py`; pinned by `tests/test_protocol.py`.
 
 ## Project map
 
-### macOS app (production target) — `macos-app/`
+### macOS app (production target): `macos-app/`
 
-SwiftUI + CoreBluetooth. No Python dependency. Standalone: it owns the BLE
-connections and has no network surface. (One device allows one BLE connection
-at a time, so close the app before driving the same strip from the CLI.)
-History note: an HTTP server (`127.0.0.1:8765`), Hermes NLU port, and a Claude
-Code "flash on approval" hook existed briefly and were removed on 2026-07-10.
+SwiftUI + CoreBluetooth, macOS 14+, Observation (`@Observable`). No Python
+dependency and no network surface. One device allows one BLE connection at a
+time, so close the app (or turn off "Connect to lights at launch") before
+driving the same strip from the CLI. History note: an HTTP server
+(`127.0.0.1:8765`), Hermes NLU port, and a Claude Code "flash on approval"
+hook existed briefly and were removed on 2026-07-10. The app was overhauled
+into 2.0 on 2026-10-22 (menu bar extra, scenes as looks/sequences, coalescing
+transport, auto-connect/reconnect, sleep timer, identify, white boost).
 
-- `macos-app/MelkLED/Protocol/MelkProtocol.swift` — Swift port of the wire protocol (byte builders, effect enum, white constants). Mirrors `melk_led/protocol.py`.
-- `macos-app/MelkLED/BLE/MelkController.swift` — `@MainActor` observable: scan, connect, multi-device fan-out, group + scene management.
-- `macos-app/MelkLED/BLE/MelkDevice.swift` — per-device model (CoreBluetooth, login handshake, write).
-- `macos-app/MelkLED/Models/Scenes.swift` — user-editable scene model (`LightScene`/`SceneStep`, Codable). "movie" is the ONLY built-in.
-- `macos-app/MelkLED/Models/Groups.swift` — `LightGroup` model (name + member UUIDs).
-- `macos-app/MelkLED/Models/DeviceStore.swift` — JSON stores under `~/Library/Application Support/MelkLED/`: `devices.json` (aliases), `groups.json`, `scenes.json`.
-- `macos-app/MelkLED/Views/ControlSurface.swift` — main control panel (power, colour, brightness, white, scene grid, effects).
-- `macos-app/MelkLED/Views/SceneEditorView.swift` — custom scene editor sheet (ordered steps, live preview).
-- `macos-app/MelkLED/Views/GroupEditorView.swift` — group editor sheet (name + member checklist).
-- `macos-app/MelkLED/Views/DetailViews.swift` — device / group / all-lights detail adapters.
-- `macos-app/MelkLED/ContentView.swift` — root split view (All Lights, Groups, Controllers).
-- `macos-app/MelkLED/MelkLEDApp.swift` — app entry point.
+- `MelkLED/Protocol/MelkProtocol.swift`: Swift port of the wire protocol. Mirrors `melk_led/protocol.py` (plus a two-channel white builder).
+- `MelkLED/Models/LightState.swift`: `RGB`, `LightState` (the app's record of what a strip shows), `LightCommand` (high-level command with a coalescing slot), `Outbox` (latest value wins per slot).
+- `MelkLED/Models/Scenes.swift`: `LightScene`: a static look or a `ColorSequence` (fade/jump, loop). Starter set written on first launch; all editable. Migrates 1.x step-list scenes.
+- `MelkLED/Models/Groups.swift`: `LightGroup` (name + member UUIDs).
+- `MelkLED/Models/Persistence.swift`: JSON stores under `~/Library/Application Support/MelkLED/`: `devices.json` (id, name, last state, in sidebar order; reads the 1.x alias map), `groups.json`, `scenes.json`.
+- `MelkLED/BLE/MelkDevice.swift`: per-light observable model plus transport state (peripheral, outbox, reconnect bookkeeping).
+- `MelkLED/BLE/MelkController.swift`: the single CoreBluetooth owner: scan, connect with timeout, login, exponential-backoff reconnect, paced write pump, light/group/scene registry.
+- `MelkLED/BLE/MelkController+Commands.swift`: what views call: target-set commands, identify (blink), sleep timer.
+- `MelkLED/BLE/MelkController+Playback.swift`: scene playback; colour sequences run on one host-side task per target set.
+- `MelkLED/Views/ControlPanel.swift`: the control panel for any set of lights (power, brightness, Colour/White/Effect, scenes).
+- `MelkLED/Views/Controls.swift`: colour wheel, gradient slider, card, swatches.
+- `MelkLED/Views/SceneViews.swift`: scene grid/tile and scene editor sheet.
+- `MelkLED/Views/GroupEditorView.swift`: group editor sheet.
+- `MelkLED/Views/DetailViews.swift`: light / group / all-lights adapters.
+- `MelkLED/Views/MenuBarPanel.swift`: menu bar extra.
+- `MelkLED/Views/SettingsView.swift`: Settings (`SettingsKey` lives here).
+- `MelkLED/ContentView.swift`: root split view, sidebar, `Router` (selection, sheets, alerts), Bluetooth banner.
+- `MelkLED/MelkLEDApp.swift`: app entry: window, menu bar extra, Settings, Lights menu.
+
+App conventions:
+- Views never loop over devices; they pass a target array to a
+  `MelkController` command. Manual changes stop a colour sequence on those
+  lights.
+- Never write frames directly: go through `send` (updates state) or
+  `transmit` (raw, state untouched, used for blinks and sleep fades). The
+  outbox coalesces by slot, so don't add throttling in views.
+- MELK is write-only; `LightState` is what the app last sent, persisted per
+  light. The first lit command after each connect also pushes brightness.
 
 ### Python package (CLI / reference / automation) — `melk_led/`
 

@@ -16,6 +16,18 @@ end-to-end. The Python package stays as the reference/CLI/automation surface.
 Remaining hardware step: connect to a real strip from the app UI and confirm
 colours/scenes land (BLE writes are unverifiable without the physical lights).
 
+**UPDATE (2026-10-22): MelkLED 2.0 overhaul.** The macOS app was reworked:
+menu bar extra, one control panel for any light/group/all, colour wheel,
+scenes as static looks or colour sequences (starter set on first launch),
+sleep timer, identify (blink), auto-connect at launch with backoff
+reconnect, a coalescing paced write queue, persisted per-light state, and a
+"Boost white brightness" setting that drives both white channels harder.
+The hard-coded `led1`-`led4` seeds are gone; lights come from scans and
+`devices.json`. See `macos-app/README.md` and the AGENTS.md project map.
+Verified: clean build, model logic harness, and the app connecting and
+logging in to all 4 strips. Not yet verified by eye: that boosted white is
+visibly brighter and looks right on these strips.
+
 ## What is done and verified
 
 - Phase 1-2 (research + protocol): COMPLETE. MELK-OA10 is an
@@ -90,8 +102,6 @@ CoreBluetooth). It builds clean and launches. The architecture is:
 The Python package (`melk_led/`) remains as the CLI and reference
 implementation (its own REST/Hermes files still exist but are demoted).
 
-`melk_led/async_runner.py` is an Option B leftover (asyncio bridge for PyObjC).
-Safe to delete; it is not used by the app or tests.
 
 ## Repo map
 
@@ -138,4 +148,6 @@ pytest                                             # offline tests
 1. Connect to a real strip from the app UI and confirm colours/scenes land
    visually (BLE writes are unverifiable without the physical lights).
 2. Map led1-led4 to physical room names and update `~/.melk-led.toml` aliases.
-3. Consider deleting `melk_led/async_runner.py` (Option B leftover, unused).
+3. Check white with "Boost white brightness" on vs off (Settings) and keep
+   whichever looks better; if boosted white misbehaves, the balanced mapping
+   is the reference behaviour.

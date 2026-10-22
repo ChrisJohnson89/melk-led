@@ -2,16 +2,18 @@
 //  MelkController.swift
 //  MelkLED
 //
-//  The single BLE owner for the whole app. Owns one CBCentralManager, acts as
-//  central + peripheral delegate for every controller, and exposes a small
-//  high-level command surface (on/off/colour/brightness/white/effect/scene)
-//  used by both the SwiftUI views and the local HTTP control endpoint.
+//  The single BLE owner for the whole app: one CBCentralManager acting as
+//  central + peripheral delegate for every controller, plus the registry of
+//  lights, groups and scenes the views read.
 //
-//  Design mirrors the Python reference stack (device.py / manager.py):
-//    * connect -> discover fff0 service -> find fff3 write characteristic
-//    * mandatory login handshake (7E 07 83, then 7E 04 04) with ~1s spacing
-//    * frames queued while connecting are flushed once login completes
-//    * one central; commands fan out to a resolved set of devices
+//  Connection lifecycle (mirrors melk_led/device.py):
+//    connect -> discover fff0 -> find fff3 -> login (7E 07 83, 7E 04 04, ~1s
+//    apart) -> ready. Known lights connect automatically at launch, and drop
+//    outs reconnect with backoff while the user wants the light connected.
+//
+//  Transport: each device has a coalescing Outbox (see LightState.swift)
+//  drained by a paced pump, so slider drags and fades never flood the radio
+//  and the latest value always lands.
 //
 //  CBCentralManager is created with queue == nil, so every delegate callback
 //  arrives on the main queue, matching this @MainActor type.
@@ -22,76 +24,66 @@ import CoreBluetooth
 import SwiftUI
 
 @MainActor
-final class MelkController: NSObject, ObservableObject {
+@Observable
+final class MelkController: NSObject {
 
-    // The 4 controllers already discovered during protocol bring-up
-    // (see HANDOFF.md). Seeding their CoreBluetooth UUIDs lets the app show
-    // and connect to them immediately, before any scan. Aliases persist and
-    // can be renamed in the UI.
-    static let seededDevices: [(uuid: String, name: String)] = [
-        ("2C6B9004-9E7D-2D9B-3546-4613A77E254E", "led1"),
-        ("9448314C-F489-8169-B3F2-48145D7B5579", "led2"),
-        ("92F38122-6791-0C44-FE33-0C78501BFF39", "led3"),
-        ("CB1606C6-A343-AA43-170C-007F2F00D287", "led4"),
-    ]
+    private static let loginStepDelay: Duration = .seconds(1)
+    private static let writeGap: Duration = .milliseconds(30)
+    private static let connectTimeout: Duration = .seconds(12)
+    private static let scanDuration: Duration = .seconds(8)
 
-    // Delay between the two login frames. MELK firmware is picky; ~1s is what
-    // the reference implementations use and what works reliably in practice.
-    private let loginStepDelay: TimeInterval = 1.0
-    private let maxConnectRetries = 3
+    private(set) var devices: [MelkDevice] = []
+    private(set) var groups: [LightGroup] = []
+    private(set) var scenes: [LightScene] = []
+    private(set) var isScanning = false
+    private(set) var bluetoothState: CBManagerState = .unknown
+    /// Short-lived status line, e.g. "Found MELK-OA10". Clears itself.
+    private(set) var notice: String?
 
-    @Published private(set) var devices: [MelkDevice] = []
-    @Published private(set) var groups: [LightGroup] = []
-    @Published private(set) var customScenes: [LightScene] = []
-    @Published private(set) var isScanning = false
-    @Published private(set) var bluetoothState: CBManagerState = .unknown
-    @Published private(set) var lastMessage: String = ""
+    /// The colour sequence currently playing (see MelkController+Playback).
+    var playing: PlayingScene?
+    /// The pending sleep timer (see MelkController+Commands).
+    var sleepTimer: SleepTimer?
 
-    private var central: CBCentralManager!
-    private var byPeripheral: [UUID: MelkDevice] = [:]
-    private var connectRetries: [UUID: Int] = [:]
-    private let store = DeviceStore()
-    private let groupStore = GroupStore()
-    private let sceneStore = SceneStore()
+    @ObservationIgnored var playbackTask: Task<Void, Never>?
+    @ObservationIgnored var sleepTask: Task<Void, Never>?
+    @ObservationIgnored private var central: CBCentralManager!
+    @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored private var noticeTask: Task<Void, Never>?
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
 
     override init() {
         super.init()
+        devices = DeviceStore.load().map { MelkDevice(id: $0.id, name: $0.name, state: $0.state) }
+        groups = GroupStore.load()
+        scenes = SceneStore.load()
+        if !Storage.exists("scenes.json") { SceneStore.save(scenes) }
         central = CBCentralManager(delegate: self, queue: nil)
-        seedKnownDevices()
-        groups = groupStore.load()
-        customScenes = sceneStore.load()
-    }
-
-    // MARK: - Seeding & persistence
-
-    private func seedKnownDevices() {
-        let saved = store.load()
-        // Union of the built-in seeds and anything the user has saved before.
-        var entries = MelkController.seededDevices.map { (UUID(uuidString: $0.uuid), $0.name) }
-        for (uuidStr, name) in saved where !MelkController.seededDevices.contains(where: { $0.uuid == uuidStr }) {
-            entries.append((UUID(uuidString: uuidStr), name))
-        }
-        for (uuid, name) in entries {
-            guard let uuid else { continue }
-            let display = saved[uuid.uuidString] ?? name
-            let device = MelkDevice(id: uuid, name: display)
-            devices.append(device)
-            byPeripheral[uuid] = device
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveDevicesNow() }
         }
     }
 
-    private func persist() {
-        store.save(devices.reduce(into: [:]) { $0[$1.id.uuidString] = $1.name })
+    // MARK: - Lookup & settings
+
+    func device(_ id: UUID) -> MelkDevice? {
+        devices.first { $0.id == id }
     }
 
-    /// Re-attach CBPeripheral objects for seeded devices once Bluetooth is on.
-    private func retrieveSeededPeripherals() {
-        let ids = devices.map(\.id)
-        for peripheral in central.retrievePeripherals(withIdentifiers: ids) {
-            if let device = byPeripheral[peripheral.identifier] {
-                device.peripheral = peripheral
-                peripheral.delegate = self
-            }
+    var readyCount: Int { devices.filter(\.isReady).count }
+
+    var autoConnect: Bool { UserDefaults.standard.object(forKey: SettingsKey.autoConnect) as? Bool ?? true }
+    var boostWhite: Bool { UserDefaults.standard.object(forKey: SettingsKey.boostWhite) as? Bool ?? true }
+
+    func post(_ text: String) {
+        notice = text
+        noticeTask?.cancel()
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            self?.notice = nil
         }
     }
 
@@ -99,238 +91,323 @@ final class MelkController: NSObject, ObservableObject {
 
     func startScan() {
         guard bluetoothState == .poweredOn else {
-            lastMessage = "Bluetooth is not powered on."
+            post("Bluetooth is not available.")
             return
         }
+        scanTask?.cancel()
         isScanning = true
-        lastMessage = "Scanning for MELK controllers…"
         central.scanForPeripherals(withServices: nil, options: [
             CBCentralManagerScanOptionAllowDuplicatesKey: false,
         ])
-        // Auto-stop after a reasonable window.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+        scanTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.scanDuration)
+            guard !Task.isCancelled else { return }
             self?.stopScan()
         }
     }
 
     func stopScan() {
+        scanTask?.cancel()
+        scanTask = nil
         guard isScanning else { return }
         central.stopScan()
         isScanning = false
     }
 
+    private func uniqueName(_ base: String) -> String {
+        let taken = Set(devices.map(\.name))
+        guard taken.contains(base) else { return base }
+        var n = 2
+        while taken.contains("\(base) \(n)") { n += 1 }
+        return "\(base) \(n)"
+    }
+
     // MARK: - Connection lifecycle
 
+    /// Connect (if not already) and keep reconnecting until `disconnect`.
     func connect(_ device: MelkDevice) {
-        guard bluetoothState == .poweredOn else {
-            lastMessage = "Bluetooth is not powered on."
-            return
-        }
-        if device.peripheral == nil {
-            // Try to retrieve it by identifier (works for seeded/known devices).
-            if let p = central.retrievePeripherals(withIdentifiers: [device.id]).first {
-                device.peripheral = p
-                p.delegate = self
-            }
+        device.wantsConnection = true
+        guard bluetoothState == .poweredOn,
+              device.connection == .idle || device.connection == .unreachable else { return }
+        if device.peripheral == nil,
+           let p = central.retrievePeripherals(withIdentifiers: [device.id]).first {
+            device.peripheral = p
         }
         guard let peripheral = device.peripheral else {
-            lastMessage = "\(device.name): not found yet — run a scan."
+            markUnreachable(device, reason: "wasn't found. Check it has power, then scan.")
             return
         }
-        guard device.connectionState == .disconnected else { return }
-        device.connectionState = .connecting
         peripheral.delegate = self
+        device.connection = .connecting
         central.connect(peripheral, options: nil)
+        device.connectTask?.cancel()
+        device.connectTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.connectTimeout)
+            guard !Task.isCancelled, let self, device.connection.isBusy else { return }
+            self.central.cancelPeripheralConnection(peripheral)
+            self.markUnreachable(device, reason: "isn't responding.")
+        }
     }
 
+    /// Drop the connection and stop reconnecting.
     func disconnect(_ device: MelkDevice) {
-        guard let peripheral = device.peripheral else { return }
-        central.cancelPeripheralConnection(peripheral)
+        device.wantsConnection = false
+        device.connectTask?.cancel()
+        device.outbox.removeAll()
+        device.connection = .idle
+        if let peripheral = device.peripheral {
+            central.cancelPeripheralConnection(peripheral)
+        }
     }
 
-    private func beginLogin(_ device: MelkDevice) {
-        guard let peripheral = device.peripheral, device.writeCharacteristic != nil else { return }
-        device.connectionState = .loggingIn
-        let sequence = MelkProtocol.loginSequence
-        for (index, frame) in sequence.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + loginStepDelay * Double(index)) {
-                guard device.peripheral === peripheral,
+    private func markUnreachable(_ device: MelkDevice, reason: String) {
+        if device.reconnectAttempts == 0 { post("\(device.name) \(reason)") }
+        device.connection = .unreachable
+        resetTransport(device)
+        device.outbox.removeAll()
+        scheduleReconnect(device)
+    }
+
+    private func resetTransport(_ device: MelkDevice) {
+        device.writeCharacteristic = nil
+        device.isWriting = false
+        device.brightnessSynced = false
+    }
+
+    /// Retry with exponential backoff (1s, 2s, 4s… capped at 60s).
+    private func scheduleReconnect(_ device: MelkDevice) {
+        guard device.wantsConnection else { return }
+        let delay = min(60, 1 << min(device.reconnectAttempts, 6))
+        device.reconnectAttempts += 1
+        device.connectTask?.cancel()
+        device.connectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, device.wantsConnection else { return }
+            self.connect(device)
+        }
+    }
+
+    /// A connection ended or failed. Reconnect if the user still wants it.
+    private func handleDrop(_ peripheral: CBPeripheral) {
+        guard let device = device(peripheral.identifier) else { return }
+        resetTransport(device)
+        // `.unreachable` means we cancelled on purpose and already scheduled a retry.
+        guard device.connection != .unreachable else { return }
+        device.connection = .idle
+        scheduleReconnect(device)
+    }
+
+    private func beginLogin(_ device: MelkDevice, _ peripheral: CBPeripheral) {
+        device.connection = .loggingIn
+        Task { [weak self] in
+            for frame in MelkProtocol.loginSequence {
+                guard device.peripheral === peripheral, device.connection == .loggingIn,
                       let char = device.writeCharacteristic else { return }
                 peripheral.writeValue(frame, for: char, type: .withoutResponse)
+                try? await Task.sleep(for: Self.loginStepDelay)
             }
-        }
-        // Mark ready one step after the final login frame, then flush queue.
-        DispatchQueue.main.asyncAfter(deadline: .now() + loginStepDelay * Double(sequence.count)) { [weak self] in
-            guard let self, device.peripheral === peripheral else { return }
-            device.connectionState = .ready
-            self.connectRetries[device.id] = 0
-            self.lastMessage = "\(device.name): connected."
-            self.flush(device)
+            guard let self, device.connection == .loggingIn, device.writeCharacteristic != nil else { return }
+            device.connectTask?.cancel()
+            device.connection = .ready
+            device.reconnectAttempts = 0
+            self.pump(device)
         }
     }
 
-    // MARK: - Command surface
-
-    /// Queue frames for a device, connecting/logging in first if needed.
-    func send(_ frames: [Data], to device: MelkDevice) {
-        guard !frames.isEmpty else { return }
-        device.pendingFrames.append(contentsOf: frames)
-        switch device.connectionState {
-        case .ready:
-            flush(device)
-        case .connecting, .loggingIn:
-            break // will flush once ready
-        case .disconnected:
+    private func bluetoothDidPowerOn() {
+        for p in central.retrievePeripherals(withIdentifiers: devices.map(\.id)) {
+            device(p.identifier)?.peripheral = p
+            p.delegate = self
+        }
+        for device in devices where autoConnect || !device.outbox.isEmpty {
             connect(device)
         }
+        startScan()
     }
 
-    private func flush(_ device: MelkDevice) {
-        guard device.connectionState == .ready,
-              let peripheral = device.peripheral,
-              let char = device.writeCharacteristic else { return }
-        let frames = device.pendingFrames
-        device.pendingFrames.removeAll()
-        for frame in frames {
-            peripheral.writeValue(frame, for: char, type: .withoutResponse)
+    private func bluetoothDidGoAway() {
+        isScanning = false
+        for device in devices {
+            device.connectTask?.cancel()
+            device.connection = .idle
+            resetTransport(device)
         }
     }
 
-    // Single-device high-level commands (also update optimistic UI state).
+    // MARK: - Transport
 
-    func setOn(_ device: MelkDevice, _ on: Bool) {
-        device.isOn = on
-        send([MelkProtocol.power(on: on)], to: device)
+    /// Record commands in each device's state and queue them for the strip,
+    /// connecting first where needed. Lighting a strip that is off powers it
+    /// on, and the first lit command after a connect also syncs brightness.
+    func send(_ commands: [LightCommand], to targets: [MelkDevice]) {
+        for device in targets {
+            for command in commands {
+                if command.turnsOn && !device.state.isOn {
+                    device.outbox.push(.power(true))
+                    device.state.isOn = true
+                }
+                device.state.apply(command)
+                device.outbox.push(command)
+                if command.slot == .brightness { device.brightnessSynced = true }
+            }
+            if device.state.isOn && !device.brightnessSynced {
+                device.outbox.push(.brightness(device.state.brightness))
+                device.brightnessSynced = true
+            }
+            deliver(device)
+        }
+        scheduleSave()
     }
 
-    func setColor(_ device: MelkDevice, _ color: Color) {
-        device.color = color
-        device.isOn = true
-        let (r, g, b) = Self.rgb(from: color)
-        send([MelkProtocol.color(r: r, g: g, b: b)], to: device)
+    /// Queue a command without touching the recorded state (identify blinks,
+    /// sleep-timer fades), so the next real command restores the look.
+    func transmit(_ command: LightCommand, to device: MelkDevice) {
+        device.outbox.push(command)
+        deliver(device)
     }
 
-    func setColor(_ device: MelkDevice, r: Int, g: Int, b: Int) {
-        device.color = Color(.sRGB, red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
-        device.isOn = true
-        send([MelkProtocol.color(r: r, g: g, b: b)], to: device)
+    private func deliver(_ device: MelkDevice) {
+        switch device.connection {
+        case .ready: pump(device)
+        case .idle, .unreachable: connect(device)
+        case .connecting, .loggingIn: break  // flushed once ready
+        }
     }
 
-    func setBrightness(_ device: MelkDevice, percent: Int) {
-        device.brightness = Double(percent)
-        send([MelkProtocol.brightness(percent: percent)], to: device)
+    /// Write the next queued frame, then wait `writeGap` before the next one.
+    private func pump(_ device: MelkDevice) {
+        guard device.connection == .ready, !device.isWriting,
+              let peripheral = device.peripheral,
+              let char = device.writeCharacteristic,
+              peripheral.canSendWriteWithoutResponse,
+              let command = device.outbox.pop() else { return }
+        peripheral.writeValue(command.frame(boostWhite: boostWhite), for: char, type: .withoutResponse)
+        device.isWriting = true
+        Task { [weak self] in
+            try? await Task.sleep(for: Self.writeGap)
+            device.isWriting = false
+            self?.pump(device)
+        }
     }
 
-    func setWhite(_ device: MelkDevice, warmPercent: Int) {
-        device.warmPercent = Double(warmPercent)
-        device.isOn = true
-        send([MelkProtocol.colorTemperature(warmPercent: warmPercent)], to: device)
+    // MARK: - Lights
+
+    func rename(_ device: MelkDevice, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        device.name = trimmed
+        saveDevicesNow()
     }
 
-    func setEffect(_ device: MelkDevice, id: Int) {
-        device.isOn = true
-        send([MelkProtocol.effect(id: id)], to: device)
+    /// Remove a light from the app (it reappears if found by a later scan).
+    func forget(_ device: MelkDevice) {
+        stopPlayback(touching: [device])
+        disconnect(device)
+        devices.removeAll { $0.id == device.id }
+        for i in groups.indices { groups[i].memberIDs.removeAll { $0 == device.id } }
+        GroupStore.save(groups)
+        saveDevicesNow()
     }
 
-    func apply(_ scene: LightScene, to device: MelkDevice) {
-        device.isOn = true
-        send(scene.frames, to: device)
+    func moveDevices(from source: IndexSet, to destination: Int) {
+        devices.move(fromOffsets: source, toOffset: destination)
+        saveDevicesNow()
+    }
+
+    private func scheduleSave() {
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            self?.saveDevicesNow()
+        }
+    }
+
+    func saveDevicesNow() {
+        saveTask?.cancel()
+        DeviceStore.save(devices.map(\.stored))
     }
 
     // MARK: - Groups
 
-    /// Devices belonging to a group, in the group's member order.
+    /// Devices belonging to a group, in sidebar order.
     func members(of group: LightGroup) -> [MelkDevice] {
-        group.memberIDs.compactMap { id in devices.first { $0.id == id } }
+        devices.filter { group.memberIDs.contains($0.id) }
     }
 
     /// Create or update a group (matched by id), dropping unknown member IDs.
     func saveGroup(_ group: LightGroup) {
         var cleaned = group
-        cleaned.name = cleaned.name.trimmingCharacters(in: .whitespaces)
-        cleaned.memberIDs = cleaned.memberIDs.filter { id in devices.contains { $0.id == id } }
+        cleaned.name = cleaned.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        cleaned.memberIDs = cleaned.memberIDs.filter { device($0) != nil }
         guard !cleaned.name.isEmpty else { return }
         if let idx = groups.firstIndex(where: { $0.id == cleaned.id }) {
             groups[idx] = cleaned
         } else {
             groups.append(cleaned)
         }
-        groupStore.save(groups)
+        GroupStore.save(groups)
     }
 
     func deleteGroup(_ group: LightGroup) {
         groups.removeAll { $0.id == group.id }
-        groupStore.save(groups)
+        GroupStore.save(groups)
+    }
+
+    func moveGroups(from source: IndexSet, to destination: Int) {
+        groups.move(fromOffsets: source, toOffset: destination)
+        GroupStore.save(groups)
     }
 
     // MARK: - Scenes
 
-    /// Movie (built-in) followed by the user's own scenes.
-    var allScenes: [LightScene] { [Scenes.movie] + customScenes }
-
-    /// Create or update a user scene (matched by id). Built-ins are immutable.
+    /// Create or update a scene (matched by id).
     func saveScene(_ scene: LightScene) {
         var cleaned = scene
-        cleaned.name = cleaned.name.trimmingCharacters(in: .whitespaces)
-        cleaned.isBuiltin = false
-        guard !cleaned.name.isEmpty, !cleaned.steps.isEmpty else { return }
-        if let idx = customScenes.firstIndex(where: { $0.id == cleaned.id }) {
-            customScenes[idx] = cleaned
+        cleaned.name = cleaned.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.name.isEmpty else { return }
+        if let idx = scenes.firstIndex(where: { $0.id == cleaned.id }) {
+            scenes[idx] = cleaned
         } else {
-            customScenes.append(cleaned)
+            scenes.append(cleaned)
         }
-        sceneStore.save(customScenes)
+        SceneStore.save(scenes)
+    }
+
+    func duplicateScene(_ scene: LightScene) {
+        var copy = scene
+        copy.id = UUID()
+        copy.name = "\(scene.name) Copy"
+        if let idx = scenes.firstIndex(where: { $0.id == scene.id }) {
+            scenes.insert(copy, at: idx + 1)
+        } else {
+            scenes.append(copy)
+        }
+        SceneStore.save(scenes)
     }
 
     func deleteScene(_ scene: LightScene) {
-        guard !scene.isBuiltin else { return }
-        customScenes.removeAll { $0.id == scene.id }
-        sceneStore.save(customScenes)
-    }
-
-    // MARK: - Alias editing
-
-    func rename(_ device: MelkDevice, to newName: String) {
-        let trimmed = newName.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return }
-        device.name = trimmed
-        persist()
-    }
-
-    // MARK: - Colour helpers
-
-    static func rgb(from color: Color) -> (Int, Int, Int) {
-        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.white
-        return (Int((ns.redComponent * 255).rounded()),
-                Int((ns.greenComponent * 255).rounded()),
-                Int((ns.blueComponent * 255).rounded()))
+        if playing?.sceneID == scene.id { stopPlayback() }
+        scenes.removeAll { $0.id == scene.id }
+        SceneStore.save(scenes)
     }
 }
 
 // MARK: - CBCentralManagerDelegate
 //
 // The central is created with `queue: nil`, so every delegate callback is
-// delivered on the main queue. The methods are declared `nonisolated` to
-// satisfy the (non-isolated) delegate protocol, then immediately re-enter the
-// main actor via `assumeIsolated` — correct at runtime and clean under Swift 6.
+// delivered on the main queue. The methods are `nonisolated` to satisfy the
+// protocol, then re-enter the main actor via `assumeIsolated`.
 
 extension MelkController: CBCentralManagerDelegate {
 
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         MainActor.assumeIsolated {
             bluetoothState = central.state
-            switch central.state {
-            case .poweredOn:
-                lastMessage = "Bluetooth ready."
-                retrieveSeededPeripherals()
-            case .poweredOff:
-                lastMessage = "Bluetooth is off."
-            case .unauthorized:
-                lastMessage = "Bluetooth permission denied — enable it in System Settings."
-            case .unsupported:
-                lastMessage = "Bluetooth LE is not supported on this Mac."
-            default:
-                break
+            if central.state == .poweredOn {
+                bluetoothDidPowerOn()
+            } else {
+                bluetoothDidGoAway()
             }
         }
     }
@@ -344,26 +421,30 @@ extension MelkController: CBCentralManagerDelegate {
             guard let advName else { return }
             let upper = advName.uppercased()
             guard MelkProtocol.namePrefixes.contains(where: { upper.hasPrefix($0) }) else { return }
+            let rssi = RSSI.intValue == 127 ? nil : RSSI.intValue  // 127 = unavailable
 
-            if let existing = byPeripheral[peripheral.identifier] {
+            peripheral.delegate = self
+            if let existing = device(peripheral.identifier) {
                 existing.peripheral = peripheral
-                existing.isDiscovered = true
-                peripheral.delegate = self
+                existing.rssi = rssi ?? existing.rssi
+                if existing.connection == .unreachable, existing.wantsConnection {
+                    existing.reconnectAttempts = 0
+                    connect(existing)  // it's back in range
+                }
             } else {
-                let device = MelkDevice(id: peripheral.identifier, name: advName, peripheral: peripheral)
-                device.isDiscovered = true
-                peripheral.delegate = self
+                let device = MelkDevice(id: peripheral.identifier, name: uniqueName(advName))
+                device.peripheral = peripheral
+                device.rssi = rssi
                 devices.append(device)
-                byPeripheral[peripheral.identifier] = device
-                persist()
+                saveDevicesNow()
+                post("Found \(device.name).")
             }
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         MainActor.assumeIsolated {
-            guard let device = byPeripheral[peripheral.identifier] else { return }
-            device.connectionState = .connecting
+            guard device(peripheral.identifier) != nil else { return }
             peripheral.discoverServices([CBUUID(string: MelkProtocol.serviceUUID)])
         }
     }
@@ -371,42 +452,13 @@ extension MelkController: CBCentralManagerDelegate {
     nonisolated func centralManager(_ central: CBCentralManager,
                                     didFailToConnect peripheral: CBPeripheral,
                                     error: Error?) {
-        MainActor.assumeIsolated {
-            retryOrFail(peripheral, reason: error?.localizedDescription ?? "connect failed")
-        }
+        MainActor.assumeIsolated { handleDrop(peripheral) }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager,
                                     didDisconnectPeripheral peripheral: CBPeripheral,
                                     error: Error?) {
-        MainActor.assumeIsolated {
-            guard let device = byPeripheral[peripheral.identifier] else { return }
-            device.writeCharacteristic = nil
-            // If we still have work queued, try to reconnect; otherwise go idle.
-            if !device.pendingFrames.isEmpty {
-                device.connectionState = .disconnected
-                retryOrFail(peripheral, reason: error?.localizedDescription ?? "disconnected")
-            } else {
-                device.connectionState = .disconnected
-            }
-        }
-    }
-
-    private func retryOrFail(_ peripheral: CBPeripheral, reason: String) {
-        guard let device = byPeripheral[peripheral.identifier] else { return }
-        let attempts = (connectRetries[device.id] ?? 0) + 1
-        connectRetries[device.id] = attempts
-        if attempts <= maxConnectRetries {
-            device.connectionState = .connecting
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 * Double(attempts)) { [weak self] in
-                self?.central.connect(peripheral, options: nil)
-            }
-        } else {
-            device.connectionState = .disconnected
-            device.pendingFrames.removeAll()
-            connectRetries[device.id] = 0
-            lastMessage = "\(device.name): \(reason)"
-        }
+        MainActor.assumeIsolated { handleDrop(peripheral) }
     }
 }
 
@@ -416,16 +468,12 @@ extension MelkController: CBPeripheralDelegate {
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         MainActor.assumeIsolated {
-            guard error == nil else {
-                retryOrFail(peripheral, reason: error!.localizedDescription)
+            guard error == nil, let service = peripheral.services?.first else {
+                central.cancelPeripheralConnection(peripheral)  // -> handleDrop -> retry
                 return
             }
-            for service in peripheral.services ?? [] {
-                peripheral.discoverCharacteristics(
-                    [CBUUID(string: MelkProtocol.writeCharacteristicUUID),
-                     CBUUID(string: MelkProtocol.notifyCharacteristicUUID)],
-                    for: service)
-            }
+            peripheral.discoverCharacteristics(
+                [CBUUID(string: MelkProtocol.writeCharacteristicUUID)], for: service)
         }
     }
 
@@ -433,15 +481,21 @@ extension MelkController: CBPeripheralDelegate {
                                 didDiscoverCharacteristicsFor service: CBService,
                                 error: Error?) {
         MainActor.assumeIsolated {
-            guard let device = byPeripheral[peripheral.identifier], error == nil else {
-                if error != nil { retryOrFail(peripheral, reason: error!.localizedDescription) }
+            guard let device = device(peripheral.identifier) else { return }
+            let writeUUID = CBUUID(string: MelkProtocol.writeCharacteristicUUID)
+            guard error == nil,
+                  let char = service.characteristics?.first(where: { $0.uuid == writeUUID }) else {
+                central.cancelPeripheralConnection(peripheral)
                 return
             }
-            let writeUUID = CBUUID(string: MelkProtocol.writeCharacteristicUUID)
-            if let char = service.characteristics?.first(where: { $0.uuid == writeUUID }) {
-                device.writeCharacteristic = char
-                beginLogin(device)
-            }
+            device.writeCharacteristic = char
+            beginLogin(device, peripheral)
+        }
+    }
+
+    nonisolated func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        MainActor.assumeIsolated {
+            if let device = device(peripheral.identifier) { pump(device) }
         }
     }
 }
